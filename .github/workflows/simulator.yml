@@ -1,0 +1,97 @@
+name: iOS Simulator Check
+
+on:
+  push:
+    branches:
+      - simulator-check
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-launch:
+    runs-on: macos-15
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Select an available iPhone simulator
+        shell: bash
+        run: |
+          set -euo pipefail
+          DEVICE_LINE="$(xcrun simctl list devices available | grep -m 1 'iPhone')"
+          DEVICE_ID="$(printf '%s\n' "$DEVICE_LINE" | sed -E 's/.*\(([0-9A-F-]{36})\).*/\1/')"
+          DEVICE_NAME="$(printf '%s\n' "$DEVICE_LINE" | sed -E 's/^[[:space:]]*([^()]*) \(.*/\1/' | xargs)"
+          if [[ ! "$DEVICE_ID" =~ ^[0-9A-F-]{36}$ ]]; then
+            echo "Could not find an available iPhone simulator."
+            xcrun simctl list devices available
+            exit 1
+          fi
+          echo "DEVICE_ID=$DEVICE_ID" >> "$GITHUB_ENV"
+          echo "DEVICE_NAME=$DEVICE_NAME" >> "$GITHUB_ENV"
+          echo "Using $DEVICE_NAME ($DEVICE_ID)"
+
+      - name: Build for iOS Simulator
+        shell: bash
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project Fofac.xcodeproj \
+            -scheme Fofac \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,id=$DEVICE_ID" \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            build 2>&1 | tee build.log
+
+      - name: Boot simulator, install and launch Fofac
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          xcrun simctl boot "$DEVICE_ID" 2>/dev/null || true
+          xcrun simctl bootstatus "$DEVICE_ID" -b
+          open -a Simulator
+          xcrun simctl status_bar "$DEVICE_ID" override \
+            --time "9:41" \
+            --dataNetwork wifi \
+            --wifiMode active \
+            --wifiBars 3 \
+            --cellularMode active \
+            --cellularBars 4 \
+            --batteryState charged \
+            --batteryLevel 100 || true
+
+          APP_PATH="build/Build/Products/Debug-iphonesimulator/Fofac.app"
+          test -d "$APP_PATH"
+          xcrun simctl install "$DEVICE_ID" "$APP_PATH"
+          xcrun simctl launch "$DEVICE_ID" com.falor.fofac
+          sleep 8
+          xcrun simctl io "$DEVICE_ID" screenshot artifacts/fofac-home.png
+          xcrun simctl list devices available > artifacts/simulator-devices.txt
+          printf 'Device: %s\nUDID: %s\nBundle: com.falor.fofac\n' \
+            "$DEVICE_NAME" "$DEVICE_ID" > artifacts/run-info.txt
+          ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" artifacts/Fofac-Simulator.app.zip
+
+      - name: Save build log
+        if: always()
+        run: |
+          mkdir -p artifacts
+          if [ -f build.log ]; then cp build.log artifacts/build.log; fi
+
+      - name: Upload simulator results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fofac-ios-simulator
+          path: artifacts/
+          if-no-files-found: warn
+          retention-days: 7
